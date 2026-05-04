@@ -664,6 +664,7 @@ function getEnhancedPath(): string {
   const paths = [
     "/opt/homebrew/bin",
     "/usr/local/bin",
+    join(homedir(), ".opencode", "bin"),
     "/usr/bin",
     "/bin",
     "/usr/sbin",
@@ -1193,6 +1194,25 @@ WantedBy=timers.target
 `
 }
 
+function systemdUserEnv(): { stdio: "ignore"; env: NodeJS.ProcessEnv } {
+  const uid = process.getuid?.() ?? 0
+  const busPath = `/run/user/${uid}/bus`
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: getEnhancedPath() + ":" + (process.env.PATH ?? ""),
+  }
+  if (!env.DBUS_SESSION_BUS_ADDRESS && existsSync(busPath)) {
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${busPath}`
+  }
+  if (!env.XDG_RUNTIME_DIR) {
+    const xdgRuntime = `/run/user/${uid}`
+    if (existsSync(xdgRuntime)) {
+      env.XDG_RUNTIME_DIR = xdgRuntime
+    }
+  }
+  return { stdio: "ignore" as const, env }
+}
+
 function installSystemdJob(job: Job): void {
   ensureDir(SYSTEMD_USER_DIR)
   ensureDir(LOGS_DIR)
@@ -1203,11 +1223,12 @@ function installSystemdJob(job: Job): void {
 
   const servicePath = join(SYSTEMD_USER_DIR, `opencode-job-${scopeId}-${job.slug}.service`)
   const timerPath = join(SYSTEMD_USER_DIR, `opencode-job-${scopeId}-${job.slug}.timer`)
+  const sEnv = systemdUserEnv()
 
   // Also stop/disable legacy units (pre-scope)
   try {
-    execSync(`systemctl --user stop opencode-job-${job.slug}.timer`, { stdio: "ignore" })
-    execSync(`systemctl --user disable opencode-job-${job.slug}.timer`, { stdio: "ignore" })
+    execSync(`systemctl --user stop opencode-job-${job.slug}.timer`, sEnv)
+    execSync(`systemctl --user disable opencode-job-${job.slug}.timer`, sEnv)
   } catch {}
 
   // Write service and timer
@@ -1215,21 +1236,22 @@ function installSystemdJob(job: Job): void {
   writeFileSync(timerPath, createSystemdTimer(job))
 
   // Reload and enable
-  execSync("systemctl --user daemon-reload")
-  execSync(`systemctl --user enable opencode-job-${scopeId}-${job.slug}.timer`)
-  execSync(`systemctl --user start opencode-job-${scopeId}-${job.slug}.timer`)
+  execSync("systemctl --user daemon-reload", sEnv)
+  execSync(`systemctl --user enable opencode-job-${scopeId}-${job.slug}.timer`, sEnv)
+  execSync(`systemctl --user start opencode-job-${scopeId}-${job.slug}.timer`, sEnv)
 }
 
 function uninstallSystemdJob(job: Job): void {
   const scopeId = job.scopeId || deriveScopeId(job.workdir || homedir())
+  const sEnv = systemdUserEnv()
 
   const scopedTimerUnit = `opencode-job-${scopeId}-${job.slug}.timer`
   const legacyTimerUnit = `opencode-job-${job.slug}.timer`
 
   for (const timerUnit of [scopedTimerUnit, legacyTimerUnit]) {
     try {
-      execSync(`systemctl --user stop ${timerUnit}`, { stdio: "ignore" })
-      execSync(`systemctl --user disable ${timerUnit}`, { stdio: "ignore" })
+      execSync(`systemctl --user stop ${timerUnit}`, sEnv)
+      execSync(`systemctl --user disable ${timerUnit}`, sEnv)
     } catch {}
   }
 
@@ -1246,8 +1268,8 @@ function uninstallSystemdJob(job: Job): void {
     }
   }
 
-  try {
-    execSync("systemctl --user daemon-reload", { stdio: "ignore" })
+    try {
+    execSync("systemctl --user daemon-reload", systemdUserEnv())
   } catch {}
 }
 
@@ -1301,10 +1323,7 @@ function isSystemdUserAvailable(): boolean {
   if (!IS_LINUX) return false
   if (!isCommandAvailable("systemctl")) return false
   try {
-    execSync("systemctl --user show-environment", {
-      stdio: "ignore",
-      env: buildRunEnvironment(),
-    })
+    execSync("systemctl --user show-environment", systemdUserEnv())
     return true
   } catch {
     return false
@@ -2206,16 +2225,19 @@ function buildOpencodeArgs(job: Job): { command: string; args: string[] } {
     args.push("--share")
   }
 
-  if (run.title) {
-    args.push("--title", run.title)
-  }
+  const SCHEDULER_TITLE_PREFIX = "\u23F0 Scheduled: "
+  const effectiveTitle = run.title
+    ? (run.title.startsWith(SCHEDULER_TITLE_PREFIX) ? run.title : `${SCHEDULER_TITLE_PREFIX}${run.title}`)
+    : `${SCHEDULER_TITLE_PREFIX}${job.name}`
+  args.push("--title", effectiveTitle)
 
   if (run.continue) {
     args.push("--continue")
   }
 
-  if (run.session) {
-    args.push("--session", run.session)
+  const effectiveSession = run.session || (!run.continue ? `scheduler:${job.slug}` : undefined)
+  if (effectiveSession) {
+    args.push("--session", effectiveSession)
   }
 
   for (const file of run.files ?? []) {
